@@ -2,6 +2,7 @@ import os
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
+from threading import Lock
 
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
@@ -9,7 +10,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 import numpy as np
 from PIL import Image
-from tensorflow.keras.models import load_model
+from starlette.concurrency import run_in_threadpool
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +18,9 @@ BINARY_MODEL_PATH = PROJECT_ROOT / "models" / "pneumonia_binary.keras"
 LEGACY_BINARY_MODEL_PATH = PROJECT_ROOT / "models" / "pneumonia_model.keras"
 IMAGE_SIZE = 224
 PNEUMONIA_THRESHOLD = 0.5
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_IMAGE_PIXELS = 20_000_000
+INFERENCE_LOCK = Lock()
 
 
 app = FastAPI(
@@ -66,12 +70,14 @@ def resolve_model_path() -> Path:
 
 @lru_cache(maxsize=1)
 def get_model():
+    from tensorflow.keras.models import load_model
+
     return load_model(str(resolve_model_path()))
 
 
 def preprocess_for_binary_model(image: Image.Image) -> np.ndarray:
     img_resized = image.resize((IMAGE_SIZE, IMAGE_SIZE))
-    img_array = np.array(img_resized).astype("float32") / 255.0
+    img_array = np.asarray(img_resized, dtype=np.float32) / 255.0
     return np.expand_dims(img_array, axis=0)
 
 
@@ -112,20 +118,33 @@ def health_check() -> dict[str, str]:
     }
 
 
-@app.post("/analyze")
-async def analyze_image(image: UploadFile = File(...)) -> dict:
-    if not image.content_type or not image.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="Le fichier envoye doit etre une image.")
-
-    image_bytes = await image.read()
-    await image.close()
-
+def analyze_image_bytes(image_bytes: bytes) -> dict:
     try:
-        pil_image = Image.open(BytesIO(image_bytes)).convert("RGB")
-    except Exception as exc:
+        with Image.open(BytesIO(image_bytes)) as source:
+            if source.width * source.height > MAX_IMAGE_PIXELS:
+                raise HTTPException(status_code=413, detail="L'image dépasse 20 mégapixels.")
+            pil_image = source.convert("RGB")
+    except Image.DecompressionBombError as exc:
+        raise HTTPException(status_code=413, detail="L'image dépasse 20 mégapixels.") from exc
+    except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="Image invalide ou illisible.") from exc
 
+    with pil_image, INFERENCE_LOCK:
+        try:
+            return predict_binary(pil_image)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail="Le modèle binaire est indisponible.") from exc
+
+
+@app.post("/analyze")
+async def analyze_image(image: UploadFile = File(...)) -> dict:
     try:
-        return predict_binary(pil_image)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        if not image.content_type or not image.content_type.startswith("image/"):
+            raise HTTPException(status_code=400, detail="Le fichier envoye doit etre une image.")
+        image_bytes = await image.read(MAX_IMAGE_BYTES + 1)
+    finally:
+        await image.close()
+
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Le fichier dépasse 8 Mio.")
+    return await run_in_threadpool(analyze_image_bytes, image_bytes)
