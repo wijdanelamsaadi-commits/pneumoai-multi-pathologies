@@ -1,11 +1,6 @@
-# PneumoAI - Binary Pneumonia Detection
+# PneumoAI — Binary Pneumonia Detection
 
-PneumoAI is a PFE project for chest X-ray analysis. This version intentionally returns to a reliable binary workflow:
-
-- `Normal`
-- `Pneumonia`
-
-This version keeps the scope intentionally binary because the Pneumonia/Normal workflow is preferred for reliability.
+PneumoAI is an educational computer-vision prototype that classifies chest X-ray images as **Normal** or **Pneumonia**. It uses a TensorFlow/Keras model, a FastAPI inference API, and a React interface. Its scope is model experimentation and software integration. It is not validated for clinical use.
 
 ## Technologies
 
